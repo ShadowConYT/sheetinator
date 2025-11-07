@@ -1,3 +1,6 @@
 __pycache__/
 old/
 test-components/
+DS_Store/
+.vscode/
+.DS_Store

@@ -1,252 +1,256 @@
 import streamlit as st
-import logging
-import time
-from utils.camera import start_camera, stop_camera, take_photo
-from utils.pdfer import save_pdf, delete_page
-from utils.detection import process_frame
+from PIL import Image
+import io
+import os
+import cv2
+import numpy as np
+from imutils.perspective import four_point_transform
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
 
-st.set_page_config(page_title="Barcode Document Scanner", layout="wide")
-st.title("📄 Barcode Document Scanner")
-st.caption("Automatically detects barcodes for filenames and captures A4 paper documents")
+st.set_page_config(page_title="Sheetinator — Scan to PDF", layout="wide")
 
-# Initialize session state variables
-if 'camera_active' not in st.session_state:
-    st.session_state.camera_active = False
-if 'captured_images' not in st.session_state:
-    st.session_state.captured_images = []
-if 'page_metadata' not in st.session_state:
-    st.session_state.page_metadata = []
-if 'video_capture' not in st.session_state:
-    st.session_state.video_capture = None
-if 'current_barcode' not in st.session_state:
-    st.session_state.current_barcode = None
-if 'current_paper' not in st.session_state:
-    st.session_state.current_paper = None
-if 'detected_barcode' not in st.session_state:
-    st.session_state.detected_barcode = None
-if 'manual_filename' not in st.session_state:
-    st.session_state.manual_filename = ""
+st.title("Sheetinator — Scan multiple pages and save as PDF")
 
-# Sidebar controls
-st.sidebar.header("📹 Camera Controls")
-camera_url = st.sidebar.text_input(
-    "Camera URL", 
-    value="http://192.168.1.100:4747/video",
-    help="Enter your mobile camera URL (e.g., from IP Webcam app)"
-)
 
-# Camera buttons
-col1, col2 = st.sidebar.columns(2)
-with col1:
-    st.button(
-        "▶️ Start", 
-        on_click=lambda: start_camera(camera_url), 
-        type="primary", 
-        disabled=st.session_state.camera_active,
-        use_container_width=True
-    )
-with col2:
-    st.button(
-        "⏹️ Stop", 
-        on_click=stop_camera, 
-        type="secondary", 
-        disabled=not st.session_state.camera_active,
-        use_container_width=True
-    )
+def ensure_state():
+    if 'pages' not in st.session_state:
+        st.session_state['pages'] = []
+    if 'seen_files' not in st.session_state:
+        st.session_state['seen_files'] = set()
 
-st.sidebar.markdown("---")
 
-# Capture controls
-st.sidebar.header("📸 Capture Controls")
-st.button(
-    "📷 Take Photo", 
-    on_click=take_photo, 
-    disabled=not st.session_state.camera_active or st.session_state.current_paper is None,
-    help="Capture the detected paper document",
-    use_container_width=True
-)
+# Helper to get bytes from a PIL image
+def _bytes_from_pil(pil_img: Image.Image, fmt='JPEG'):
+    buf = io.BytesIO()
+    pil_img.save(buf, format=fmt)
+    return buf.getvalue()
 
-# Filename controls
-st.sidebar.header("📝 Filename Settings")
-if st.session_state.detected_barcode:
-    st.sidebar.success(f"📊 Barcode detected: {st.session_state.detected_barcode}")
-    st.sidebar.info("Will use barcode value as filename")
-else:
-    st.sidebar.warning("📊 No barcode detected")
-    st.session_state.manual_filename = st.sidebar.text_input(
-        "Manual filename",
-        value=st.session_state.manual_filename,
-        help="Enter filename if barcode cannot be read"
-    )
 
-# PDF controls
-st.sidebar.markdown("---")
-st.sidebar.header("📄 PDF Controls")
-if st.session_state.captured_images:
-    st.sidebar.info(f"📄 {len(st.session_state.captured_images)} page(s) captured")
-    st.button(
-        "💾 Generate PDF", 
-        on_click=save_pdf, 
-        type="primary",
-        use_container_width=True
-    )
-else:
-    st.sidebar.info("No pages captured yet")
+# --- OpenCV helpers for document detection & perspective correction ---
+def pil_to_cv2(pil_img: Image.Image):
+    arr = np.array(pil_img)
+    # RGB to BGR
+    if arr.ndim == 3:
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    else:
+        return arr
 
-# Main content area
-col1, col2 = st.columns(2)
 
-# Initialize current state
-st.session_state.current_barcode = None
-st.session_state.current_paper = None
+def cv2_to_pil(cv_img):
+    # BGR to RGB
+    if cv_img.ndim == 3:
+        cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(cv_img)
 
-if st.session_state.camera_active:
-    # Camera feed processing
-    with col1:
-        st.subheader("📹 Live Camera Feed")
-        camera_placeholder = st.empty()
-    
-    with col2:
-        st.subheader("🎯 Detection Results")
-        detection_placeholder = st.empty()
-        status_placeholder = st.empty()
-    
-    # Process camera frames
-    frame_count = 0
-    while st.session_state.camera_active:
-        ret, frame = st.session_state.video_capture.read()
-        if not ret:
-            logger.error("Failed to read frame from camera")
-            st.sidebar.error("📹 Camera feed lost! Stopping...")
-            st.session_state.camera_active = False
-            break
 
-        frame_count += 1
-        
-        # Process every frame but log every 30 frames to avoid spam
-        if frame_count % 30 == 0:
-            logger.info(f"Processing frame {frame_count}")
-        
-        # Detect barcode and paper
-        barcode_value, paper_image, annotated_frame = process_frame(frame)
-        
-        # Update session state
-        st.session_state.current_barcode = barcode_value
-        st.session_state.current_paper = paper_image
-        
-        # Update detected barcode for filename (only if not already set)
-        if barcode_value and not st.session_state.detected_barcode:
-            st.session_state.detected_barcode = barcode_value
-            logger.info(f"New barcode detected for filename: {barcode_value}")
-        
-        # Display camera feed
-        camera_placeholder.image(
-            annotated_frame, 
-            channels="BGR", 
-            use_container_width=True,
-            caption="Live feed with barcode (green) and paper (blue) detection"
-        )
-        
-        # Display detection results
-        if paper_image is not None:
-            detection_placeholder.image(
-                paper_image,
-                channels="BGR",
-                use_container_width=True,
-                caption="📄 Detected Paper Document"
-            )
-            
-            status_text = "✅ **Paper detected!**"
-            if barcode_value:
-                status_text += f"\n🔍 **Barcode:** `{barcode_value}`"
+def detect_document_contour(cv_img):
+    """Return a 4x2 contour (np.array) if found, otherwise None."""
+    h, w = cv_img.shape[:2]
+    gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edged = cv2.Canny(blur, 50, 150)
+
+    contours, _ = cv2.findContours(edged.copy(), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:10]
+
+    for cnt in contours:
+        peri = cv2.arcLength(cnt, True)
+        approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
+        if len(approx) == 4:
+            # check area is reasonable
+            area = cv2.contourArea(approx)
+            if area > 0.05 * (w * h):
+                return approx.reshape(4, 2)
+    return None
+
+
+def draw_contour_overlay(cv_img, pts):
+    overlay = cv_img.copy()
+    if pts is not None:
+        pts_int = pts.reshape((-1, 1, 2)).astype(int)
+        cv2.polylines(overlay, [pts_int], isClosed=True, color=(0, 255, 0), thickness=4)
+    return overlay
+
+
+def auto_crop_pil(pil_img: Image.Image):
+    """Detect document in PIL image, return (cropped_pil, overlay_pil, detected_flag)."""
+    cv_img = pil_to_cv2(pil_img)
+    pts = detect_document_contour(cv_img)
+    overlay = draw_contour_overlay(cv_img, pts)
+    if pts is not None:
+        try:
+            warped = four_point_transform(cv_img, pts)
+            cropped_pil = cv2_to_pil(warped)
+            return cropped_pil, cv2_to_pil(overlay), True
+        except Exception:
+            return pil_img, cv2_to_pil(overlay), False
+    else:
+        return pil_img, cv2_to_pil(overlay), False
+
+# ---------------------------------------------------------------------
+
+
+def add_image_bytes(b: bytes, name: str = None):
+    try:
+        img = Image.open(io.BytesIO(b))
+        # normalize to RGB for PDF
+        img = img.convert('RGB')
+    except Exception as e:
+        st.error(f"Failed to read image: {e}")
+        return False
+
+    key = (name or str(len(st.session_state['pages'])), len(b))
+    if key in st.session_state['seen_files']:
+        return False
+
+    st.session_state['pages'].append(img)
+    st.session_state['seen_files'].add(key)
+    return True
+
+
+def remove_page(idx: int):
+    try:
+        st.session_state['pages'].pop(idx)
+    except Exception:
+        pass
+
+
+def clear_pages():
+    st.session_state['pages'] = []
+    st.session_state['seen_files'] = set()
+
+
+def make_pdf_bytes(images):
+    if not images:
+        return None
+    buf = io.BytesIO()
+    # first image then append rest
+    first, rest = images[0], images[1:]
+    first.save(buf, format='PDF', save_all=True, append_images=rest)
+    buf.seek(0)
+    return buf
+
+
+ensure_state()
+
+left, right = st.columns([2, 1])
+
+with left:
+    st.header("Capture or upload pages")
+
+    camera_file = st.camera_input("Use your camera to capture a page")
+
+    uploaded = st.file_uploader("Or upload image files (multiple)", type=['png', 'jpg', 'jpeg', 'webp', 'tiff'], accept_multiple_files=True)
+
+    autodetect = st.checkbox("Auto-detect & crop document (show perimeter overlay)", value=True)
+
+    # handle camera capture
+    if camera_file is not None:
+        raw_bytes = camera_file.getvalue()
+        pil = Image.open(io.BytesIO(raw_bytes))
+        pil = pil.convert('RGB')
+        if autodetect:
+            cropped, overlay_pil, detected = auto_crop_pil(pil)
+            # show overlay and indicate detection
+            if detected:
+                st.image(overlay_pil, caption="Detected perimeter (overlay)")
             else:
-                status_text += "\n⚠️ **No barcode detected**"
-            
-            status_placeholder.success(status_text)
+                st.info("No document perimeter detected; using original capture.")
+            added = add_image_bytes(_bytes_from_pil(cropped), name=getattr(camera_file, 'name', 'camera'))
         else:
-            detection_placeholder.info("📄 Position A4 paper in camera view...")
-            status_placeholder.warning("⚠️ No paper detected in frame")
-        
-        # Small delay to prevent overwhelming the UI
-        time.sleep(0.1)
-    
-    if not st.session_state.camera_active:
-        stop_camera()
+            added = add_image_bytes(raw_bytes, name=getattr(camera_file, 'name', 'camera'))
 
-else:
-    # Camera not active - show instructions
-    with col1:
-        st.info("""
-        ### 📱 Setup Instructions
-        1. Install IP Webcam app on your phone
-        2. Start the server and note the URL
-        3. Enter the URL above and click "Start"
-        4. Position documents with barcodes in view
-        """)
-    
-    with col2:
-        st.info("""
-        ### 🎯 Detection Features
-        - **Barcode Detection**: Automatically reads barcodes for filenames
-        - **Paper Detection**: Highlights A4-sized documents
-        - **Auto Cropping**: Extracts and straightens paper
-        - **Page Management**: Add/delete pages before PDF creation
-        """)
+        if added:
+            st.success("Captured page added")
 
-# Display captured pages with management options
-if st.session_state.captured_images:
+    # handle uploads
+    if uploaded:
+        added_any = False
+        for f in uploaded:
+            try:
+                data = f.getvalue()
+            except Exception:
+                data = None
+            if data:
+                pil = Image.open(io.BytesIO(data)).convert('RGB')
+                if autodetect:
+                    cropped, overlay_pil, detected = auto_crop_pil(pil)
+                    if detected:
+                        st.image(overlay_pil, caption=f"Detected perimeter for {f.name}")
+                        to_add = _bytes_from_pil(cropped)
+                    else:
+                        st.info(f"No document detected in {f.name}; using original image.")
+                        to_add = data
+                else:
+                    to_add = data
+
+                if add_image_bytes(to_add, name=f.name):
+                    added_any = True
+
+        if added_any:
+            st.success("Uploaded pages added")
+
     st.markdown("---")
-    st.subheader(f"📄 Captured Pages ({len(st.session_state.captured_images)})")
-    
-    # Create columns for page display
-    cols_per_row = 3
-    for i in range(0, len(st.session_state.captured_images), cols_per_row):
-        cols = st.columns(cols_per_row)
-        
-        for j in range(cols_per_row):
-            idx = i + j
-            if idx < len(st.session_state.captured_images):
-                with cols[j]:
-                    img = st.session_state.captured_images[idx]
-                    
-                    # Get page metadata
-                    page_info = ""
-                    if idx < len(st.session_state.page_metadata):
-                        metadata = st.session_state.page_metadata[idx]
-                        if metadata.get('barcode'):
-                            page_info = f"🔍 {metadata['barcode']}"
-                        else:
-                            page_info = "📄 No barcode"
-                    
-                    st.image(
-                        img, 
-                        channels="BGR", 
-                        caption=f"Page {idx + 1}",
-                        use_container_width=True
-                    )
-                    
-                    if page_info:
-                        st.caption(page_info)
-                    
-                    # Delete button for each page
-                    if st.button(f"🗑️ Delete", key=f"delete_{idx}", use_container_width=True):
-                        delete_page(idx)
-                        st.rerun()
+    st.write("Preview of scanned pages (you can remove individual pages)")
 
-# Footer with logging info
-with st.expander("🔧 Debug Information"):
-    st.json({
-        "camera_active": st.session_state.camera_active,
-        "captured_pages": len(st.session_state.captured_images),
-        "current_barcode": st.session_state.current_barcode,
-        "detected_barcode": st.session_state.detected_barcode,
-        "manual_filename": st.session_state.manual_filename,
-        "paper_detected": st.session_state.current_paper is not None
-    })
+    # Preview pages
+    pages = st.session_state['pages']
+    if pages:
+        for i, img in enumerate(list(pages)):
+            c1, c2 = st.columns([6, 1])
+            with c1:
+                st.image(img, caption=f"Page {i+1}", use_column_width=True)
+            with c2:
+                if st.button("Remove", key=f"remove_{i}"):
+                    remove_page(i)
+                    st.experimental_rerun()
+
+    else:
+        st.info("No pages yet. Capture from camera or upload image files.")
+
+with right:
+    st.header("Save PDF")
+    filename = st.text_input("PDF filename (without extension)", value="scanned_document")
+    save_locally = st.checkbox("Also save PDF to output/ folder on server", value=True)
+
+    if st.button("Save PDF"):
+        if not st.session_state['pages']:
+            st.warning("No pages to save. Capture or upload at least one page.")
+        else:
+            pdf_bytes = make_pdf_bytes(st.session_state['pages'])
+            if pdf_bytes is None:
+                st.error("Failed to create PDF")
+            else:
+                download_name = f"{filename}.pdf"
+                st.success("PDF ready — click to download")
+                st.download_button(label="Download PDF", data=pdf_bytes, file_name=download_name, mime='application/pdf')
+
+                if save_locally:
+                    os.makedirs('output', exist_ok=True)
+                    path = os.path.join('output', download_name)
+                    try:
+                        with open(path, 'wb') as f:
+                            f.write(pdf_bytes.getbuffer())
+                        st.write(f"Saved to `{path}` on server")
+                    except Exception as e:
+                        st.error(f"Failed to save locally: {e}")
+
+                # After saving, offer an option to clear
+                if st.button("Clear scanned pages after saving"):
+                    clear_pages()
+                    st.experimental_rerun()
+
+    st.markdown("---")
+    st.write("Other actions")
+    if st.button("Clear all pages"):
+        clear_pages()
+        st.experimental_rerun()
+
+    st.markdown("---")
+    st.write("Tips:")
+    st.write("- Use the camera to quickly capture each page, press Save PDF only when you want to stitch them all.")
+    st.write("- You can upload multiple images at once. The order in the preview is the order in the output PDF.")
+
+
+st.markdown("---")
+st.caption("Built with Streamlit — press ⌘+R to refresh the app if you change files")
